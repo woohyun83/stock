@@ -13,11 +13,13 @@
   - `403` 권한 없음 (관리자 전용)
   - `404` 리소스 없음 / 없는 `/api` 경로
   - `500` 서버 내부 오류
-- CORS: `app.js`의 전역 CORS 설정(`origin: true, credentials: true`)이 `/api`에도 적용됩니다.
-  브라우저 클라이언트는 `credentials: 'include'`로 요청하면 됩니다.
+- CORS: Express와 Socket.IO 모두 `origin: true, credentials: true`가 기본값이며, `CORS_ORIGIN` 환경변수(쉼표 구분 Origin 목록)로 허용 Origin을 제한할 수 있습니다.
+  브라우저 클라이언트는 `credentials: 'include'`(Socket.IO는 `withCredentials: true`)로 요청하면 됩니다.
 - 인증: 기존 웹 앱과 같은 쿠키 세션(`connect.sid`)을 사용합니다.
   `POST /api/auth/login` 성공 시 `Set-Cookie`로 세션이 설정되며, 이후 요청에 해당 쿠키를 보내면 됩니다.
   실패한 로그인은 `401`을 반환하며 사용자 존재 여부를 노출하지 않습니다.
+  서버 분리 모드에서도 두 프로세스가 같은 Redis 세션 저장소와 `SESSION_SECRET`을 사용하므로, Web UI 서버(`/check`)에서 로그인한 쿠키를 API 서버와 Socket.IO가 그대로 인식합니다.
+- 서버 분리 실행(API + Socket.IO 프로세스 / Web UI 프로세스), 환경 변수(`API_HOST`, `API_PORT`, `WEB_HOST`, `WEB_PORT`, `SOCKET_URL`, `API_URL`, `CORS_ORIGIN`, `REDIS_URL` 등)는 [README.md](./README.md)를 참고하세요.
 - 날짜 형식은 모두 `YYYYMMDD` (예: `20251218`)입니다.
 
 ---
@@ -298,6 +300,10 @@
 
 - `include/stock_service.js` — 주식 조회/정렬/이력/업종·테마 집계/관찰목록 공용 서비스 (Socket.IO와 REST가 공유)
 - `include/api_router.js` — `/api/...` Express 라우터
-- `app.js` — `/api` 라우터 마운트, Socket.IO 핸들러를 공용 서비스 호출로 정리, `/api` JSON 오류 처리 추가
+- `app.js` — 통합 모드(Web + `/api` + Socket.IO) 레거시 진입점
+- `server_api.js`, `include/api_app.js`, `include/socket_handlers.js` — API + Socket.IO 전용 프로세스 진입점과 앱/Socket 핸들러
+- `server_web.js`, `include/web_app.js` — Web UI 전용 프로세스 진입점과 Pug 라우트(Socket.IO/API URL 주입)
+- `include/config.js`, `include/session.js`, `include/redis.js` — 환경변수 설정, 공유 세션 스토어, Redis 연결/어댑터
 - `include/db.js` — 없는 사용자로 로그인 시 예외 대신 실패 결과 반환하도록 방어
 - `test/api.test.js`, `test/fake_redis.js` — 인메모리 Redis 스텁 기반 REST API 통합 테스트 (`npm test`)
+- `test/split_servers.test.js` — 서버 분리/CORS/세션 공유/Socket URL 주입/통합 모드 테스트 (`npm test`)
