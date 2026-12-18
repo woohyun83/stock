@@ -180,7 +180,13 @@ async function get_admin_id(){
 }
 
 async function login(id, password){
-  var userinfo = JSON.parse(await clientSession.get('user_' + id));
+  var userinfo = null;
+  try {
+    const raw = await clientSession.get('user_' + id);
+    userinfo = raw ? JSON.parse(raw) : null;
+  } catch(err) {
+    userinfo = null;
+  }
   if(userinfo){
     if(password == userinfo.password){
       userinfo.result = true;

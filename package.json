@@ -1,4 +1,7 @@
 {
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.1.0",
     "adm-zip": "^0.5.16",

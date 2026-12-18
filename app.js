@@ -114,6 +114,8 @@ const config = require('./include/config.js');
 const db = require('./include/db.js');
 const stock = require('./include/stock.js');
 const industry_theme_map = require('./include/industry_theme_map.js');
+const stock_service = require('./include/stock_service.js');
+const api_router = require('./include/api_router.js');
   
 async function get_websocket_port(){
   var port = await clientSession.get('websocket_port');
@@ -198,6 +200,9 @@ if (cluster.isMaster) {
   app.use(cors(corsOptions));
   app.use('/static', express.static(path.join(__dirname, 'static')));
   app.use(session);
+
+  // JSON REST API for mobile/web clients (shares session cookie auth and stock_service logic)
+  app.use('/api', api_router.createApiRouter({ clientSession, db, stock, stockService: stock_service }));
 
   app.get('/', function(req, res) {
     if(req.session.login){
@@ -338,6 +343,19 @@ if (cluster.isMaster) {
     }
   });
 
+  // JSON error handler for /api (e.g. malformed JSON request bodies from body-parser)
+  app.use(function(err, req, res, next){
+    if(req.path && req.path.indexOf('/api') === 0){
+      const status = err && (err.status || err.statusCode) || 500;
+      if(status === 400 || (err && err.type === 'entity.parse.failed')){
+        return res.status(400).json({ error: 'invalid request body' });
+      }
+      if(status >= 500) console.error('API request error:', err && err.stack ? err.stack : err);
+      return res.status(status).json({ error: status >= 500 ? 'internal server error' : 'bad request' });
+    }
+    return next(err);
+  });
+
   var server;
   get_websocket_port().then(function(resolvedData) {
     server = http.listen(resolvedData, function(){
@@ -453,368 +471,21 @@ if (cluster.isMaster) {
     // request per-date stock list via websocket: payload may be date string or {date, topN, page, pageSize}
     socket.on('req_stock_data', async function(payload) {
       try{
-        let date;
-        let topN = '50';
-        let page = 1;
-        let pageSize = 10;
-        if(typeof payload === 'string') date = payload;
-        else if(payload && typeof payload === 'object'){
-          date = payload.date;
-          if(payload.topN !== undefined) topN = payload.topN;
-          if(payload.page) page = parseInt(payload.page, 10) || 1;
-          if(payload.pageSize) pageSize = parseInt(payload.pageSize, 10) || 10;
-        }
-
-        if(!date || !/^\d{8}$/.test(String(date))){
-          io.to(socket.id).emit('res_stock_data', { error: 'invalid date' });
-          return;
-        }
-
-        // load enriched list (with prev day values)
-        let list = await stock.get_stock_list_with_prev(String(date));
-
-        // interpret topN as pageSize (items per page). If topN provided and not 'all', it overrides pageSize.
-        if(topN !== undefined && topN !== null && topN !== 'all'){
-          const maybe = parseInt(String(topN), 10);
-          if(!isNaN(maybe) && maybe > 0) pageSize = maybe;
-        }
-
-        // Apply market and name filters against the full list before sorting/paging
-        if(payload && typeof payload === 'object'){
-          if(payload.market && String(payload.market).trim() !== '' && String(payload.market) !== 'all'){
-            const mval = String(payload.market).trim();
-            list = list.filter(s => (s.market || '').toString() === mval);
-          }
-          if(payload.name && String(payload.name).trim() !== ''){
-            const q = String(payload.name).trim().toLowerCase();
-            list = list.filter(s => (s.name || '').toString().toLowerCase().indexOf(q) !== -1);
-          }
-          // support filtering by explicit list of stock codes (members) - payload.members can be array or comma-separated string
-          if(payload.members){
-            let codes = payload.members;
-            if(typeof codes === 'string') codes = codes.split(',').map(x => x.trim());
-            if(Array.isArray(codes) && codes.length > 0){
-              const codeSet = new Set(codes.map(c => String(c)));
-              list = list.filter(s => codeSet.has(String(s.code)));
-            }
-          }
-        }
-
-        // Support optional server-side sorting by sum of last-5 day-to-day pct increases
-        const sortBy5d = payload && payload.sortBy5dSum;
-        const sortKey = payload && payload.sortKey;
-        const sortDir = payload && payload.sortDir;
-        if(sortBy5d){
-          // compute pctIncreases5 for all items (store on the object as a temporary field)
-          await Promise.all(list.map(async s => {
-            try{
-              // If we have prevSixDates (trading dates) use baseline = prevSixDates[0]
-              if(Array.isArray(prevSixDates) && prevSixDates.length >= 2){
-                // fetch history covering baseline..most recent prev date
-                const hist = await stock.get_stock_history(s.code, pctStart, pctEnd);
-                // build map date->tradeVolume
-                const volMap = {};
-                (hist || []).forEach(h => { if(h && h.date) volMap[String(h.date)] = Number(h.tradeVolume || 0); });
-                const baseline = prevSixDates[0];
-                const baselineVol = volMap[baseline] || 0;
-                const compareDates = prevSixDates.slice(1); // up to 5 dates
-                const arr = [];
-                for(const d of compareDates){
-                  const v = volMap[d] || 0;
-                  if(baselineVol > 0){
-                    arr.push(Math.round(((v - baselineVol) / baselineVol) * 100));
-                  } else {
-                    arr.push(null);
-                  }
-                }
-                if(arr.length === 0){
-                  s._pctIncreases5 = null;
-                  s._5dSum = Number.NEGATIVE_INFINITY;
-                } else {
-                  s._pctIncreases5 = arr;
-                  // sum only numeric entries
-                  s._5dSum = arr.reduce((acc, v) => acc + (typeof v === 'number' && !isNaN(v) ? v : 0), 0);
-                }
-              } else {
-                // fallback to calendar-based consecutive pct change if trading-date info is missing
-                let hist = [];
-                const start = fmtDateSub(String(date), 6);
-                const end = fmtDateSub(String(date), 1);
-                hist = await stock.get_stock_history(s.code, start, end);
-                const pctList = [];
-                for(let i=1;i<hist.length;i++){
-                  const prev = hist[i-1].tradeVolume || 0;
-                  const cur = hist[i].tradeVolume || 0;
-                  if(prev > 0){
-                    const pct = ((cur - prev) / prev) * 100;
-                    pctList.push(pct);
-                  }
-                }
-                const lastFive = pctList.slice(Math.max(0, pctList.length - 5)).map(v => Math.round(v));
-                if(lastFive.length === 0){ s._pctIncreases5 = null; s._5dSum = Number.NEGATIVE_INFINITY; }
-                else { s._pctIncreases5 = lastFive; s._5dSum = lastFive.reduce((a,b) => a + b, 0); }
-              }
-            }catch(e){ s._pctIncreases5 = null; s._5dSum = Number.NEGATIVE_INFINITY; }
-          }));
-          // sort by 5-day sum descending
-          list.sort((a,b) => (b._5dSum || 0) - (a._5dSum || 0));
-        } else if(sortKey){
-          // generic sort requested by client: sort the entire filtered list by sortKey and sortDir
-          const dir = (String(sortDir || 'desc').toLowerCase() === 'asc') ? 1 : -1;
-          const normalize = (val) => {
-            if(val === null || val === undefined || val === '-') return null;
-            // strip percent and commas
-            if(typeof val === 'string'){
-              const cleaned = val.replace(/%/g,'').replace(/,/g,'');
-              const n = Number(cleaned);
-              if(!isNaN(n)) return n;
-              return val.toString();
-            }
-            return val;
-          };
-          list = list.map(s => Object.assign({}, s, { _sortVal: normalize(s[sortKey]) }));
-          list.sort((a,b) => {
-            const A = a._sortVal;
-            const B = b._sortVal;
-            const aIsNull = (A === null || A === undefined);
-            const bIsNull = (B === null || B === undefined);
-            if(aIsNull && bIsNull) return 0;
-            if(aIsNull) return 1;
-            if(bIsNull) return -1;
-            if(typeof A === 'number' && typeof B === 'number') return (A - B) * dir;
-            return String(A).localeCompare(String(B)) * dir;
-          });
-          // cleanup helper field
-          list.forEach(s => { delete s._sortVal; });
-        } else {
-          // sort by pctChange (previous day pct change) descending; treat nulls as smallest
-          list = list.map(s => Object.assign({}, s, { _pct: (s.pctChange === null || s.pctChange === undefined) ? Number.NEGATIVE_INFINITY : Number(s.pctChange) }));
-          list.sort((a,b) => b._pct - a._pct);
-        }
-
-        const totalItems = list.length;
-        const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-        if(page < 1) page = 1;
-        if(page > totalPages) page = totalPages;
-
-        const startIndex = (page - 1) * pageSize;
-        const paged = list.slice(startIndex, startIndex + pageSize);
-
-        // compute avg5dVolumePctChange for each item in the page (reuse precomputed values when available)
-        function fmtDateSub(dstr, subDays){
-          const y = parseInt(dstr.slice(0,4),10);
-          const m = parseInt(dstr.slice(4,6),10) - 1;
-          const dd = parseInt(dstr.slice(6,8),10);
-          const dt = new Date(y, m, dd);
-          dt.setDate(dt.getDate() - subDays);
-          const yy = dt.getFullYear();
-          const mm2 = String(dt.getMonth() + 1).padStart(2,'0');
-          const dd2 = String(dt.getDate()).padStart(2,'0');
-          return `${yy}${mm2}${dd2}`;
-        }
-
-        // Determine previous trading dates using stock_date set from DB
-        let pctStart = null;
-        let pctEnd = null;
-        try{
-          const allDates = await stock.get_stock_date(); // sorted ascending
-          // filter dates strictly less than requested date
-          const prevDates = (allDates || []).filter(d => typeof d === 'string' && d < String(date)).sort();
-          if(prevDates.length > 0){
-            // take up to last 6 dates (to compute up to 5 day-to-day pct increases)
-            const lastSix = prevDates.slice(Math.max(0, prevDates.length - 6));
-            if(lastSix.length > 0){
-              pctStart = lastSix[0];
-              pctEnd = lastSix[lastSix.length - 1];
-            }
-          }
-        }catch(e){
-          pctStart = null; pctEnd = null;
-        }
-
-        const enhanced = await Promise.all(paged.map(async s => {
-          try{
-            // reuse precomputed pctIncreases5 if available (from sortBy5dSum pass)
-            if(s._pctIncreases5 !== undefined){
-              s.pctIncreases5 = s._pctIncreases5;
-            } else {
-              let hist = [];
-              if(pctStart && pctEnd){
-                hist = await stock.get_stock_history(s.code, pctStart, pctEnd);
-              } else {
-                // fallback: try a small calendar-based range as backup
-                const start = fmtDateSub(String(date), 6);
-                const end = fmtDateSub(String(date), 1);
-                hist = await stock.get_stock_history(s.code, start, end);
-              }
-              const pctList = [];
-              for(let i=1;i<hist.length;i++){
-                const prev = hist[i-1].tradeVolume || 0;
-                const cur = hist[i].tradeVolume || 0;
-                if(prev > 0){
-                  const pct = ((cur - prev) / prev) * 100;
-                  pctList.push(pct);
-                }
-              }
-              const lastFive = pctList.slice(Math.max(0, pctList.length - 5));
-              if(lastFive.length === 0){
-                s.pctIncreases5 = null;
-              }else{
-                s.pctIncreases5 = lastFive.map(v => Math.round(v));
-              }
-            }
-          }catch(e){
-            s.pctIncreases5 = null;
-          }
-          // prefer industry name from industry_info mapping when available
-          try{
-            const info = await clientSession.hGetAll('industry_info:' + s.code);
-            if(info && info.induty_name) s.industry = info.induty_name;
-          }catch(e){ /* ignore */ }
-          delete s._pct;
-          delete s._tv;
-          // cleanup temporary fields if present
-          // expose numeric avg5d for client-side sorting or display
-          if(s._5dSum !== undefined){
-            s.avg5d = s._5dSum;
-            delete s._5dSum;
-          }
-          if(s._pctIncreases5 !== undefined){
-            // keep pctIncreases5 on s (server may have stored it as _pctIncreases5 earlier)
-            if(!s.pctIncreases5 && s._pctIncreases5) s.pctIncreases5 = s._pctIncreases5;
-            delete s._pctIncreases5;
-          }
-          return s;
-        }));
-
-        // Build industry aggregation for the requested date using industry_map (industry -> [codes]) when available
-        let industryArray = [];
-        let themeArray = [];
-        try{
-          // attempt to load industry_map JSON from Redis
-          let industryMapJson = null;
-          try{ industryMapJson = await clientSession.get('industry_map'); }catch(e){ industryMapJson = null; }
-
-          if(industryMapJson){
-            // parse industry_map and build sums by iterating codes for each industry name
-            const industryMapObj = JSON.parse(industryMapJson);
-            // build a quick lookup map for current date stocks by code
-            const stockByCode = {};
-            for(const s of list){ stockByCode[String(s.code)] = s; }
-
-            for(const indName of Object.keys(industryMapObj)){
-              const codes = Array.isArray(industryMapObj[indName]) ? industryMapObj[indName] : [];
-              let tradeVolumeSum = 0;
-              let prevTradeVolumeSum = 0;
-              for(const c of codes){
-                const codeStr = String(c);
-                const s = stockByCode[codeStr];
-                if(s){
-                  const tv = parseInt(String(s.tradeVolume).replace(/,/g,'')) || 0;
-                  const prevTv = parseInt(String(s.prevTradeVolume).replace(/,/g,'')) || 0;
-                  tradeVolumeSum += tv;
-                  prevTradeVolumeSum += prevTv;
-                }
-              }
-              let pct = null;
-              if(prevTradeVolumeSum > 0){ pct = ((tradeVolumeSum - prevTradeVolumeSum) / prevTradeVolumeSum) * 100; pct = Math.round(pct * 100) / 100; }
-              industryArray.push({ induty_code: '', induty_name: indName, prevTradeVolume: prevTradeVolumeSum, tradeVolume: tradeVolumeSum, pctChange: pct, members: codes });
-            }
-            // attempt to also build themeArray from 'theme_map' if present
-            try{
-              const themeMapJson = await clientSession.get('theme_map');
-              if(themeMapJson){
-                const themeMapObj = JSON.parse(themeMapJson);
-                for(const tName of Object.keys(themeMapObj)){
-                  const codes = Array.isArray(themeMapObj[tName]) ? themeMapObj[tName] : [];
-                  let tradeVolumeSum = 0;
-                  let prevTradeVolumeSum = 0;
-                  for(const c of codes){
-                    const codeStr = String(c);
-                    const s = stockByCode[codeStr];
-                    if(s){
-                      const tv = parseInt(String(s.tradeVolume).replace(/,/g,'')) || 0;
-                      const prevTv = parseInt(String(s.prevTradeVolume).replace(/,/g,'')) || 0;
-                      tradeVolumeSum += tv;
-                      prevTradeVolumeSum += prevTv;
-                    }
-                  }
-                  let pct = null;
-                  if(prevTradeVolumeSum > 0){ pct = ((tradeVolumeSum - prevTradeVolumeSum) / prevTradeVolumeSum) * 100; pct = Math.round(pct * 100) / 100; }
-                  themeArray.push({ induty_code: '', induty_name: tName, prevTradeVolume: prevTradeVolumeSum, tradeVolume: tradeVolumeSum, pctChange: pct, members: codes });
-                }
-              }
-            }catch(e){ /* ignore theme map errors */ }
-          } else {
-            // fallback: build current industry map from stock list and industry_info as before
-            const tmp = {};
-            for(const s of list){
-              const tv = parseInt(String(s.tradeVolume).replace(/,/g,'')) || 0;
-              let induty_code = '';
-              let induty_name = s.industry || '';
-              try{
-                const info = await clientSession.hGetAll('industry_info:' + s.code);
-                if(info){ if(info.induty_code) induty_code = info.induty_code; if(info.induty_name) induty_name = info.induty_name; }
-              }catch(e){ }
-              const key = induty_code || induty_name || '__UNKNOWN__';
-              if(!tmp[key]) tmp[key] = { induty_code: induty_code || '', induty_name: induty_name || '', tradeVolume: 0, prevTradeVolume: 0 };
-              tmp[key].tradeVolume += tv;
-              // prevTradeVolume will be aggregated below
-            }
-
-            // aggregate prevTradeVolume by scanning prev Stocks (previous date)
-            let prevDate = null;
-            try{
-              const allDates = await stock.get_stock_date();
-              const sorted = (allDates || []).filter(d => typeof d === 'string').sort();
-              for(let i = sorted.length - 1; i >= 0; i--){ if(sorted[i] < String(date)){ prevDate = sorted[i]; break; } }
-            }catch(e){ prevDate = null; }
-            if(prevDate){
-              const prevStocks = await stock.get_stock_list_by_date(prevDate);
-              for(const p of prevStocks){
-                const tv = parseInt(String(p.tradeVolume).replace(/,/g,'')) || 0;
-                let induty_code = '';
-                let induty_name = p.industry || '';
-                try{
-                  const info = await clientSession.hGetAll('industry_info:' + p.code);
-                  if(info){ if(info.induty_code) induty_code = info.induty_code; if(info.induty_name) induty_name = info.induty_name; }
-                }catch(e){ }
-                const key = induty_code || induty_name || '__UNKNOWN__';
-                if(!tmp[key]) tmp[key] = { induty_code: induty_code || '', induty_name: induty_name || '', tradeVolume: 0, prevTradeVolume: 0 };
-                tmp[key].prevTradeVolume += tv;
-              }
-            }
-
-            industryArray = Object.keys(tmp).map(k => {
-              const it = tmp[k];
-              let pct = null;
-              if(it.prevTradeVolume > 0){ pct = ((it.tradeVolume - it.prevTradeVolume) / it.prevTradeVolume) * 100; pct = Math.round(pct * 100) / 100; }
-              return { induty_code: it.induty_code, induty_name: it.induty_name, prevTradeVolume: it.prevTradeVolume, tradeVolume: it.tradeVolume, pctChange: pct };
-            });
-          }
-
-          // sort by pctChange desc (nulls last) — if equal, sort by tradeVolume desc
-          industryArray.sort((a,b) => {
-            const aPct = a.pctChange === null || a.pctChange === undefined ? Number.NEGATIVE_INFINITY : a.pctChange;
-            const bPct = b.pctChange === null || b.pctChange === undefined ? Number.NEGATIVE_INFINITY : b.pctChange;
-            if(aPct !== bPct) return bPct - aPct;
-            return (b.tradeVolume || 0) - (a.tradeVolume || 0);
-          });
-        }catch(e){ console.error('industry aggregation error', e && e.message); }
-
-          // include metadata about server-side sorting so client can avoid re-sorting
-        const serverSortedBy = sortBy5d ? 'avg5d' : (sortKey || null);
-        const serverSortedDir = sortDir || null;
-        io.to(socket.id).emit('res_stock_data', { date: String(date), stocks: enhanced, page, pageSize, totalPages, totalItems, sortedBy: serverSortedBy, sortedDir: serverSortedDir, industryList: industryArray, themeList: themeArray });
+        const result = await stock_service.queryStocks(payload, { clientSession, stock });
+        io.to(socket.id).emit('res_stock_data', result);
       }catch(err){
         console.error('WS req_stock_data error:', err && err.message);
-        io.to(socket.id).emit('res_stock_data', { error: 'internal', message: err && err.message });
+        if(err && err.status === 400){
+          io.to(socket.id).emit('res_stock_data', { error: err.message });
+        }else{
+          io.to(socket.id).emit('res_stock_data', { error: 'internal', message: err && err.message });
+        }
       }
     });
 
     // request historical series for a stock code via websocket
     // payload may be string code or object { code, start, end }
-+    socket.on('req_stock_history', async function(payload) {
+    socket.on('req_stock_history', async function(payload) {
       try{
         let code, start, end;
         if(typeof payload === 'string') code = payload;
@@ -827,12 +498,16 @@ if (cluster.isMaster) {
           io.to(socket.id).emit('res_stock_history', { error: 'invalid code' });
           return;
         }
-        const history = await stock.get_stock_history(code, start, end);
-        io.to(socket.id).emit('res_stock_history', { code, history });
+        const result = await stock_service.getStockHistory(code, start, end, { clientSession, stock });
+        io.to(socket.id).emit('res_stock_history', result);
       }catch(err){
         console.error('WS req_stock_history error:', err && err.message);
-        io.to(socket.id).emit('res_stock_history', { error: 'internal', message: err && err.message });
-      } 
+        if(err && err.status === 400){
+          io.to(socket.id).emit('res_stock_history', { error: err.message });
+        }else{
+          io.to(socket.id).emit('res_stock_history', { error: 'internal', message: err && err.message });
+        }
+      }
     });
 
     socket.on('req_delete_stock_date', async function(data) {
@@ -843,96 +518,19 @@ if (cluster.isMaster) {
     // locate stock index/page for current filters so client can navigate to the page containing a code
     socket.on('req_locate_stock', async function(payload){
       try{
-        const date = payload && payload.date ? String(payload.date) : null;
-        const codeToFind = payload && payload.code ? String(payload.code) : null;
-        const pageSize = payload && payload.pageSize ? parseInt(payload.pageSize,10) || 10 : 10;
-        const market = payload && payload.market ? String(payload.market) : null;
-        const name = payload && payload.name ? String(payload.name) : null;
-        const members = payload && payload.members ? payload.members : null;
-        const sortKey = payload && payload.sortKey ? payload.sortKey : null;
-        const sortDir = payload && payload.sortDir ? payload.sortDir : null;
-        const sortBy5d = payload && payload.sortBy5dSum;
-
-        if(!date || !/^[0-9]{8}$/.test(date) || !codeToFind){
-          io.to(socket.id).emit('res_locate_stock', { error: 'invalid parameters' });
-          return;
-        }
-
-        // load list and apply same filtering/sorting as req_stock_data
-        let list = await stock.get_stock_list_with_prev(date);
-        if(market && market !== 'all') list = list.filter(s => (s.market || '').toString() === market);
-        if(name && name.trim() !== ''){
-          const q = name.trim().toLowerCase();
-          list = list.filter(s => (s.name || '').toString().toLowerCase().indexOf(q) !== -1);
-        }
-        if(members){
-          let codes = members;
-          if(typeof codes === 'string') codes = codes.split(',').map(x=>x.trim());
-          if(Array.isArray(codes) && codes.length > 0){
-            const codeSet = new Set(codes.map(c => String(c)));
-            list = list.filter(s => codeSet.has(String(s.code)));
-          }
-        }
-
-        // sorting: support sortBy5dSum or sortKey similar to req_stock_data
-        if(sortBy5d){
-          // compute avg5d for each item (best effort)
-          await Promise.all(list.map(async s => {
-            try{
-              // fallback simple computation using calendar history
-              const start = (function(dstr, sub){ const y = parseInt(dstr.slice(0,4),10); const m = parseInt(dstr.slice(4,6),10)-1; const dd = parseInt(dstr.slice(6,8),10); const dt = new Date(y,m,dd); dt.setDate(dt.getDate()-sub); const yy = dt.getFullYear(); const mm = String(dt.getMonth()+1).padStart(2,'0'); const dd2 = String(dt.getDate()).padStart(2,'0'); return `${yy}${mm}${dd2}`; })(date,6);
-              const end = (function(dstr, sub){ const y = parseInt(dstr.slice(0,4),10); const m = parseInt(dstr.slice(4,6),10)-1; const dd = parseInt(dstr.slice(6,8),10); const dt = new Date(y,m,dd); dt.setDate(dt.getDate()-sub); const yy = dt.getFullYear(); const mm = String(dt.getMonth()+1).padStart(2,'0'); const dd2 = String(dt.getDate()).padStart(2,'0'); return `${yy}${mm}${dd2}`; })(date,1);
-              const hist = await stock.get_stock_history(s.code, start, end);
-              const pctList = [];
-              for(let i=1;i<hist.length;i++){
-                const prev = hist[i-1].tradeVolume || 0;
-                const cur = hist[i].tradeVolume || 0;
-                if(prev > 0) pctList.push(((cur - prev)/prev)*100);
-              }
-              const lastFive = pctList.slice(Math.max(0,pctList.length-5));
-              s._5dSum = lastFive.length ? lastFive.reduce((a,b)=>a+b,0) : Number.NEGATIVE_INFINITY;
-            }catch(e){ s._5dSum = Number.NEGATIVE_INFINITY; }
-          }));
-          list.sort((a,b) => (b._5dSum || 0) - (a._5dSum || 0));
-        } else if(sortKey){
-          const dir = (String(sortDir || 'desc').toLowerCase() === 'asc') ? 1 : -1;
-          const normalize = (val) => {
-            if(val === null || val === undefined || val === '-') return null;
-            if(typeof val === 'string'){ const cleaned = val.replace(/%/g,'').replace(/,/g,''); const n = Number(cleaned); if(!isNaN(n)) return n; return val.toString(); }
-            return val;
-          };
-          list = list.map(s => Object.assign({}, s, { _sortVal: normalize(s[sortKey]) }));
-          list.sort((a,b) => {
-            const A = a._sortVal; const B = b._sortVal;
-            const aIsNull = (A === null || A === undefined);
-            const bIsNull = (B === null || B === undefined);
-            if(aIsNull && bIsNull) return 0;
-            if(aIsNull) return 1;
-            if(bIsNull) return -1;
-            if(typeof A === 'number' && typeof B === 'number') return (A - B) * dir;
-            return String(A).localeCompare(String(B)) * dir;
-          });
-        } else {
-          // default sort by pctChange desc
-          list = list.map(s => Object.assign({}, s, { _pct: (s.pctChange === null || s.pctChange === undefined) ? Number.NEGATIVE_INFINITY : Number(s.pctChange) }));
-          list.sort((a,b) => b._pct - a._pct);
-        }
-
-        // find index
-        const idx = list.findIndex(s => String(s.code) === String(codeToFind));
-        if(idx === -1){ io.to(socket.id).emit('res_locate_stock', { found: false }); return; }
-        const page = Math.max(1, Math.floor(idx / pageSize) + 1);
-        io.to(socket.id).emit('res_locate_stock', { found: true, index: idx, page: page, pageSize: pageSize, totalItems: list.length });
-      }catch(err){ console.error('req_locate_stock error', err && err.message); io.to(socket.id).emit('res_locate_stock', { error: err && err.message }); }
+        const result = await stock_service.locateStock(payload, { clientSession, stock });
+        io.to(socket.id).emit('res_locate_stock', result);
+      }catch(err){
+        console.error('req_locate_stock error', err && err.message);
+        io.to(socket.id).emit('res_locate_stock', { error: err && err.message });
+      }
     });
 
-    // Watchlist handlers: store a global watchlist as a Redis hash 'watchlist' mapping code->name
-    // per-user watchlist: determine userId from session (do not trust client-provided userId)
+    // Watchlist handlers: per-user Redis hash watchlist:<userId> (user id comes from session)
     socket.on('req_watchlist_get', async function(/*payload*/) {
       try{
-        if(socket.request.session.login){
-          const key = `watchlist:${socket.request.session.userInfo.id}`;
-          const map = await clientSession.hGetAll(key);
+        if(socket.request.session && socket.request.session.login){
+          const map = await stock_service.getWatchlist(socket.request.session.userInfo.id, { clientSession });
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
@@ -942,15 +540,17 @@ if (cluster.isMaster) {
     });
 
     socket.on('req_watchlist_add', async function(payload) {
-      try{        
-        if(socket.request.session.login){
-          const key = `watchlist:${socket.request.session.userInfo.id}`;
+      try{
+        if(socket.request.session && socket.request.session.login){
+          const userId = socket.request.session.userInfo.id;
+          let map;
           if(payload && payload.code){
             const code = String(payload.code);
             const name = (payload.name || '').toString();
-            await clientSession.hSet(key, code, name);
+            map = await stock_service.addWatchlist(userId, code, name, { clientSession });
+          }else{
+            map = await stock_service.getWatchlist(userId, { clientSession });
           }
-          const map = await clientSession.hGetAll(key);
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
@@ -961,13 +561,15 @@ if (cluster.isMaster) {
 
     socket.on('req_watchlist_remove', async function(payload) {
       try{
-        if(socket.request.session.login){
-          const key = `watchlist:${socket.request.session.userInfo.id}`;
+        if(socket.request.session && socket.request.session.login){
+          const userId = socket.request.session.userInfo.id;
+          let map;
           if(payload && payload.code){
             const code = String(payload.code);
-            await clientSession.hDel(key, code);
+            map = await stock_service.removeWatchlist(userId, code, { clientSession });
+          }else{
+            map = await stock_service.getWatchlist(userId, { clientSession });
           }
-          const map = await clientSession.hGetAll(key);
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
@@ -975,6 +577,5 @@ if (cluster.isMaster) {
         io.to(socket.id).emit('res_watchlist_get', {});
       }
     });
-
   });
 }
