@@ -1,7 +1,7 @@
 # stock JSON REST API
 
 모바일(Android/iOS)·웹 클라이언트가 백엔드 데이터를 사용할 수 있도록 `/api/...` 아래에 JSON REST API를 제공합니다.
-기존 Pug 화면과 Socket.IO 이벤트(`req_stock_data`, `req_stock_history`, `req_locate_stock`, `req_watchlist_*` 등)는 그대로 동작하며,
+기존 Pug 화면과 Socket.IO 이벤트(`req_stock_data`, `req_stock_history`, `req_locate_stock`, `req_watchlist_*` 등, 그리고 `auth:me`/`auth:login`/`auth:logout`)는 그대로 동작하며,
 두 경로 모두 `include/stock_service.js`의 동일한 데이터 로직을 사용합니다.
 
 ## 공통 규칙
@@ -69,6 +69,57 @@
 ```json
 { "result": true, "user": { "id": "admin", "name": "관리자", "email": "", "profile": "관리자", "admin_yn": "Y" } }
 ```
+
+---
+
+## Socket.IO 인증 (100% WebSocket)
+
+REST `/api/auth/*`와 같은 `connect.sid` 쿠키 세션을 Socket.IO 이벤트로도 사용할 수 있습니다.
+웹/모바일 클라이언트는 별도 HTTP 요청 없이 아래 이벤트만으로 세션 확인·로그인·로그아웃을 처리할 수 있습니다.
+모든 이벤트는 **ack 콜백**으로 결과를 돌려줍니다.
+
+| 이벤트 | 요청(payload) | 성공 응답 | 실패 응답 |
+|---|---|---|---|
+| `auth:me` | (없음) | `{ "ok": true, "user": { ... } }` | `{ "ok": false, "error": "Unauthorized" }` |
+| `auth:login` | `{ "id": "...", "password": "..." }` (`mb_id`/`mb_password` 별칭 허용) | `{ "ok": true, "user": { ... } }` | `{ "ok": false, "error": "Invalid credentials" }` 등 |
+| `auth:logout` | (없음) | `{ "ok": true }` | — |
+
+### `auth:me`
+
+```js
+socket.emit('auth:me', (res) => {
+  // 로그인: { ok: true, user: { id, name, email, profile, admin_yn } }
+  // 비로그인: { ok: false, error: 'Unauthorized' }
+});
+```
+
+### `auth:login`
+
+```js
+socket.emit('auth:login', { id: 'admin', password: 'admin' }, (res) => {
+  // 성공: { ok: true, user: { id, name, email, profile, admin_yn } }
+  // 실패: { ok: false, error: 'Invalid credentials' | 'id and password are required' | 'Internal server error' }
+});
+```
+
+성공 시 `socket.request.session`에 `login: true`, `userInfo`가 저장되고 `session.save()`로 세션 저장소(Redis)에 기록됩니다.
+REST `POST /api/auth/login`과 같은 사용자 검증(`db.login`)과 같은 세션을 사용하므로, REST에서 로그인한 세션으로 `auth:me`가 동작하고 반대도 마찬가지입니다.
+응답의 `user`에는 `password`가 포함되지 않습니다.
+
+### `auth:logout`
+
+```js
+socket.emit('auth:logout', (res) => {
+  // { ok: true }
+});
+```
+
+세션의 `login`/`userInfo`를 비우고 저장하므로, 같은 `connect.sid` 쿠키로 REST `/api/auth/me`와 Socket.IO `auth:me` 모두 더 이상 인증되지 않습니다. 같은 소켓 연결에서 다시 `auth:login`할 수 있습니다.
+
+### 세션 쿠키 발급 (WebSocket-only 클라이언트)
+
+브라우저가 페이지를 처음 열면 `connect.sid` 쿠키가 없습니다. express-session은 세션을 변경한 HTTP 응답에만 쿠키를 내려주므로, Socket.IO 핸드셰이크(폴링 응답 또는 WebSocket 업그레이드 응답)에서 아직 로그인되지 않은 세션을 저장하고 `Set-Cookie: connect.sid=...`를 함께 내려줍니다.
+따라서 브라우저는 `withCredentials: true`로 한 번 연결하기만 하면 쿠키를 받고, 이후 `auth:login` → 페이지 새로고침/재연결 시에도 `auth:me`가 로그인 상태를 유지합니다.
 
 ---
 
@@ -305,5 +356,7 @@
 - `server_web.js`, `include/web_app.js` — Web UI 전용 프로세스 진입점과 Pug 라우트(Socket.IO/API URL 주입)
 - `include/config.js`, `include/session.js`, `include/redis.js` — 환경변수 설정, 공유 세션 스토어, Redis 연결/어댑터
 - `include/db.js` — 없는 사용자로 로그인 시 예외 대신 실패 결과 반환하도록 방어
+- `include/socket_handlers.js` — Socket.IO 핸들러 (기존 `req_*` 이벤트 + 쿠키 세션 기반 `auth:me`, `auth:login`, `auth:logout`, 핸드셰이크 쿠키 발급)
+- `test/socket_auth.test.js` — Socket.IO 인증 이벤트/세션 유지/로그아웃 통합 테스트 (`npm test`)
 - `test/api.test.js`, `test/fake_redis.js` — 인메모리 Redis 스텁 기반 REST API 통합 테스트 (`npm test`)
 - `test/split_servers.test.js` — 서버 분리/CORS/세션 공유/Socket URL 주입/통합 모드 테스트 (`npm test`)

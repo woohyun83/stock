@@ -574,8 +574,9 @@ test('attachSocketIO registers session middleware and realtime handlers', async 
     enableBackgroundSync: false
   });
 
-  assert.equal(used.length, 1);
+  assert.equal(used.length, 2);
   assert.equal(used[0], dummySession);
+  assert.equal(used[1], socketHandlers.ensureSocketSessionCookie);
   assert.equal(typeof connHandler, 'function');
 
   const handlers = {};
@@ -586,7 +587,7 @@ test('attachSocketIO registers session middleware and realtime handlers', async 
   };
   connHandler(fakeSocket);
 
-  for(const ev of ['req_stock_data', 'req_stock_history', 'req_locate_stock', 'req_watchlist_get', 'req_watchlist_add', 'req_watchlist_remove', 'req_make_lotto', 'req_get_lotto', 'req_delete_stock_date']) {
+  for(const ev of ['req_stock_data', 'req_stock_history', 'req_locate_stock', 'req_watchlist_get', 'req_watchlist_add', 'req_watchlist_remove', 'req_make_lotto', 'req_get_lotto', 'req_delete_stock_date', 'auth:me', 'auth:login', 'auth:logout']) {
     assert.equal(typeof handlers[ev], 'function', ev + ' handler should be registered');
   }
 
