@@ -4,7 +4,7 @@ KRX 주식 거래량/종가 데이터를 수집해 Redis에 저장하고, Pug �
 모바일 클라이언트용 JSON REST API(`/api/...`)를 함께 제공합니다.
 
 - API 문서: [API.md](./API.md)
-- 테스트: `npm test` (외부 Redis 없이 인메모리 스텁으로 기존 `/api` 24개 테스트 + 분리 서버 테스트 검증)
+- 테스트: `npm test` (외부 Redis 없이 인메모리 스텁으로 REST API + 분리 서버 + Socket.IO 인증 테스트 60개 검증)
 - 요구 사항: Node.js 18+, Redis (`127.0.0.1:6379` 또는 `REDIS_URL`)
 
 ## 서버 구성 (2개 Node 프로세스 분리)
@@ -69,6 +69,29 @@ node app.js     # 또는 npm start / npm run start:combined
    - Web과 API를 서로 다른 호스트명/IP에 두면 브라우저 쿠키가 그대로 전달되지 않으므로, 같은 호스트(IP/도메인)에서 포트만 분리하거나 `SESSION_COOKIE_DOMAIN`/리버스 프록시를 사용하세요. 모바일 앱은 API 서버의 `/api/auth/login`으로 직접 로그인하면 됩니다.
 5. KRX 백그라운드 동기화(누락 거래일 수집, Redis lock `stock_fill_lock_v1`)는 API + Socket.IO 서버가 Socket.IO 연결 시 수행합니다.
 
+### Socket.IO 인증 이벤트 (`auth:me`, `auth:login`, `auth:logout`)
+
+웹/모바일 클라이언트는 REST API 없이 **Socket.IO만으로 로그인·세션 확인·로그아웃**을 처리할 수 있습니다.
+REST `/api/auth/*`와 같은 `connect.sid` 쿠키 세션을 공유합니다. (자세한 내용과 응답 형식은 [API.md](./API.md#socketio-인증-100-websocket) 참고)
+
+| 이벤트 | 요청 | 성공 응답 | 실패 응답 |
+|---|---|---|---|
+| `auth:me` | (없음, ack) | `{ ok: true, user }` | `{ ok: false, error: 'Unauthorized' }` |
+| `auth:login` | `{ id, password }` + ack | `{ ok: true, user }` | `{ ok: false, error: 'Invalid credentials' }` 등 |
+| `auth:logout` | (없음, ack) | `{ ok: true }` | — |
+
+- `auth:login` 성공 시 `socket.request.session`에 사용자를 저장하고 `session.save()`로 Redis에 기록합니다.
+- 브라우저(`withCredentials: true`)가 아직 `connect.sid` 쿠키를 갖고 있지 않으면, Socket.IO 핸드셰이크 응답에 `Set-Cookie: connect.sid=...`를 함께 내려줍니다(로그인 전 빈 세션 1개 발급). 그래서 `auth:login` 후 새로고침/재연결해도 `auth:me`로 로그인 상태가 유지됩니다.
+- `auth:logout`은 세션의 `login`/`userInfo`를 비우고 저장하여 같은 쿠키로 REST/Socket.IO 모두 인증되지 않게 합니다.
+- 예시 (브라우저, `socket.io-client`):
+
+```js
+const socket = io('http://localhost:3001', { withCredentials: true, transports: ['websocket'] });
+socket.emit('auth:me', (me) => console.log(me));
+socket.emit('auth:login', { id: 'admin', password: 'admin' }, (res) => console.log(res));
+socket.emit('auth:logout', (res) => console.log(res));
+```
+
 ### 테스트
 
 ```bash
@@ -77,3 +100,4 @@ npm test
 
 - `test/api.test.js` — 기존 `/api` REST API 통합 테스트 (인메모리 Redis 스텁)
 - `test/split_servers.test.js` — 설정/CORS/Socket URL 주입, API·Web 서버 분리 기동, 세션 공유, Socket.IO 핸드셰이크, 레거시 통합 모드 검증
+- `test/socket_auth.test.js` — Socket.IO 인증 이벤트(`auth:me`/`auth:login`/`auth:logout`), 핸드셰이크 쿠키 발급·재연결 세션 유지·REST 세션 공유 검증 (`socket.io-client` devDependency 사용)

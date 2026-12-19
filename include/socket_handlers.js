@@ -4,6 +4,61 @@ const { DateTime } = require('luxon');
 const defaultDb = require('./db.js');
 const defaultStock = require('./stock.js');
 const defaultStockService = require('./stock_service.js');
+const { sanitizeUser } = require('./api_router.js');
+
+// ---------------------------------------------------------------------------
+// Socket.IO auth helpers (100% WebSocket auth for web/mobile clients)
+// Shares the same express-session cookie session as the REST API / web app.
+//   auth:me     (ack)                   -> { ok: true, user } | { ok: false, error: 'Unauthorized' }
+//   auth:login  ({ id, password }, ack) -> { ok: true, user } | { ok: false, error }
+//   auth:logout (ack)                   -> { ok: true }
+// ---------------------------------------------------------------------------
+
+function getSocketSession(socket){
+  return socket && socket.request && socket.request.session ? socket.request.session : null;
+}
+
+function isLoggedInSession(session){
+  return !!(session && session.login && session.userInfo && session.userInfo.id);
+}
+
+function replyAck(ack, payload){
+  if(typeof ack === 'function') ack(payload);
+}
+
+function readLoginFields(payload){
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const id = body.id !== undefined ? body.id : (body.userId !== undefined ? body.userId : (body.mb_id !== undefined ? body.mb_id : body.user_id));
+  const password = body.password !== undefined ? body.password : body.mb_password;
+  return { id, password };
+}
+
+// express-session only writes the connect.sid cookie on HTTP responses that
+// modify the session. A client that talks to this server exclusively over
+// WebSocket(Socket.IO) has no such HTTP request, so a session created during
+// the handshake would never reach the browser and the login stored in it
+// would be lost on the next reconnect/reload. This engine.io middleware runs
+// right after the express-session middleware: inside the same handshake
+// request it marks and persists a not-logged-in session, so Set-Cookie is
+// included in the handshake (polling) or upgrade (websocket) response.
+function ensureSocketSessionCookie(req, res, next){
+  try{
+    const session = req && req.session;
+    if(session && !session.login){
+      if(!session.createdAt) session.createdAt = new Date().toISOString();
+      if(typeof session.save === 'function'){
+        session.save(function(err){
+          if(err) console.error('WS session save error:', err && err.message ? err.message : err);
+          next();
+        });
+        return;
+      }
+    }
+  }catch(err){
+    console.error('WS session middleware error:', err && err.message ? err.message : err);
+  }
+  next();
+}
 
 // Fill stock_date/stock_list_* from KRX for every missing date between
 // 2025-01-01 and the latest completed trading day (KST 10:00 cutoff).
@@ -92,6 +147,7 @@ function attachSocketIO(io, options = {}){
 
   if(sessionMiddleware && io.engine && typeof io.engine.use === 'function') {
     io.engine.use(sessionMiddleware);
+    io.engine.use(ensureSocketSessionCookie);
   }
 
   io.on('connection', function(socket){
@@ -106,6 +162,102 @@ function attachSocketIO(io, options = {}){
 
     socket.on('disconnect', function(){
       // console.log('user disconnected: ' + socket.id);
+    });
+
+    // ---------------- Auth (session over Socket.IO) ----------------
+
+    // Return the logged-in user from the shared cookie session.
+    socket.on('auth:me', async function(ack) {
+      try{
+        const session = getSocketSession(socket);
+        if(!isLoggedInSession(session)){
+          return replyAck(ack, { ok: false, error: 'Unauthorized' });
+        }
+        const id = session.userInfo.id;
+        let latest = null;
+        try{
+          const raw = clientSession ? await clientSession.get('user_' + id) : null;
+          if(raw) latest = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        }catch(e){ latest = null; }
+        if(latest){
+          session.userInfo = Object.assign({}, latest, { result: true });
+        }
+        const user = sanitizeUser(latest || session.userInfo);
+        if(!user) return replyAck(ack, { ok: false, error: 'Unauthorized' });
+        return replyAck(ack, { ok: true, user });
+      }catch(err){
+        console.error('WS auth:me error:', err && err.message ? err.message : err);
+        return replyAck(ack, { ok: false, error: 'Internal server error' });
+      }
+    });
+
+    // Validate credentials and store the user in the socket's session.
+    socket.on('auth:login', async function(payload, ack) {
+      if(typeof payload === 'function'){
+        ack = payload;
+        payload = {};
+      }
+      try{
+        const { id, password } = readLoginFields(payload);
+        if(id === undefined || id === null || String(id).trim() === '' || password === undefined || password === null || String(password) === ''){
+          return replyAck(ack, { ok: false, error: 'id and password are required' });
+        }
+        let userInfo;
+        try{
+          userInfo = await db.login(String(id), String(password));
+        }catch(e){
+          userInfo = { result: false };
+        }
+        if(!userInfo || !userInfo.result){
+          return replyAck(ack, { ok: false, error: 'Invalid credentials' });
+        }
+        const session = getSocketSession(socket);
+        if(!session){
+          return replyAck(ack, { ok: false, error: 'Session unavailable' });
+        }
+        session.login = true;
+        session.userInfo = userInfo;
+        const respond = () => replyAck(ack, { ok: true, user: sanitizeUser(userInfo) });
+        if(typeof session.save === 'function'){
+          session.save(function(err){
+            if(err){
+              console.error('WS session save error:', err && err.message ? err.message : err);
+              return replyAck(ack, { ok: false, error: 'Internal server error' });
+            }
+            respond();
+          });
+        }else{
+          respond();
+        }
+      }catch(err){
+        console.error('WS auth:login error:', err && err.message ? err.message : err);
+        return replyAck(ack, { ok: false, error: 'Internal server error' });
+      }
+    });
+
+    // Clear the session's auth state and persist it so the session cookie can
+    // no longer authenticate. The same session id stays usable so the client
+    // can log in again on this WebSocket connection.
+    socket.on('auth:logout', function(ack) {
+      try{
+        const session = getSocketSession(socket);
+        if(!session){
+          return replyAck(ack, { ok: true });
+        }
+        session.login = false;
+        delete session.userInfo;
+        if(typeof session.save === 'function'){
+          session.save(function(err){
+            if(err) console.error('WS session save error:', err && err.message ? err.message : err);
+            replyAck(ack, { ok: true });
+          });
+        }else{
+          replyAck(ack, { ok: true });
+        }
+      }catch(err){
+        console.error('WS auth:logout error:', err && err.message ? err.message : err);
+        replyAck(ack, { ok: true });
+      }
     });
 
     socket.on('req_make_lotto', async function() {
@@ -232,5 +384,6 @@ function attachSocketIO(io, options = {}){
 
 module.exports = {
   attachSocketIO,
-  runStockBackgroundFill
+  runStockBackgroundFill,
+  ensureSocketSessionCookie
 };
