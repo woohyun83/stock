@@ -5,6 +5,7 @@ const defaultDb = require('./db.js');
 const defaultStock = require('./stock.js');
 const defaultStockService = require('./stock_service.js');
 const { sanitizeUser } = require('./api_router.js');
+const { logger } = require('./logger.js');
 
 // ---------------------------------------------------------------------------
 // Socket.IO auth helpers (100% WebSocket auth for web/mobile clients)
@@ -48,14 +49,14 @@ function ensureSocketSessionCookie(req, res, next){
       if(!session.createdAt) session.createdAt = new Date().toISOString();
       if(typeof session.save === 'function'){
         session.save(function(err){
-          if(err) console.error('WS session save error:', err && err.message ? err.message : err);
+          if(err) logger.error('[socket] session save error (handshake): %s', err && err.message ? err.message : err);
           next();
         });
         return;
       }
     }
   }catch(err){
-    console.error('WS session middleware error:', err && err.message ? err.message : err);
+    logger.error('[socket] session middleware error: %s', err && err.message ? err.message : err);
   }
   next();
 }
@@ -69,7 +70,7 @@ async function runStockBackgroundFill({ io, clientSession, stock, socketId }){
   try {
     const acquired = await clientSession.set(lockKey, String(process.pid || '1'), { NX: true, EX: lockTtl });
     if(!acquired){
-      console.log('Background stock fill: lock not acquired, skipping on this worker.');
+      logger.info('[stock-fill] lock not acquired, skipping on this worker.');
       return;
     }
 
@@ -80,9 +81,9 @@ async function runStockBackgroundFill({ io, clientSession, stock, socketId }){
     if(kst.hour < 10){
       // before 10:00 KST -> use yesterday
       endDateObj.setDate(endDateObj.getDate() - 1);
-      console.log('Background stock fill: KST', kst.toFormat('yyyy-MM-dd HH:mm:ss'), 'before 10:00, using yesterday as end:', endDateObj.toISOString().slice(0, 10));
+      logger.info('[stock-fill] KST %s before 10:00, using yesterday as end: %s', kst.toFormat('yyyy-MM-dd HH:mm:ss'), endDateObj.toISOString().slice(0, 10));
     }else{
-      console.log('Background stock fill: KST after 10:00, including today:', kst.toFormat('yyyy-MM-dd'));
+      logger.info('[stock-fill] KST after 10:00, including today: %s', kst.toFormat('yyyy-MM-dd'));
     }
     const yyyy = endDateObj.getFullYear();
     const mm = String(endDateObj.getMonth() + 1).padStart(2, '0');
@@ -110,7 +111,7 @@ async function runStockBackgroundFill({ io, clientSession, stock, socketId }){
           }
           // small delay to be gentle to KRX
           await new Promise(r => setTimeout(r, 200));
-        }catch(e){ console.error('Background make_stock_data_for error for', key, e && e.message); }
+        }catch(e){ logger.error('[stock-fill] make_stock_data_for error for %s: %s', key, e && e.message); }
       }
       cur.setDate(cur.getDate() + 1);
     }
@@ -126,9 +127,9 @@ async function runStockBackgroundFill({ io, clientSession, stock, socketId }){
         }
         io.emit('notify_stock_data_updated', { addedDates: addedDates, allDates: allDatesLatest });
       }
-    }catch(e){ console.error('Failed to emit notify_stock_data_updated', e && e.message); }
+    }catch(e){ logger.error('[stock-fill] failed to emit notify_stock_data_updated: %s', e && e.message); }
   }catch(err){
-    console.error('Background stock fill error:', err && err.message);
+    logger.error('[stock-fill] background stock fill error: %s', err && err.stack ? err.stack : err);
   }finally{
     try{ await clientSession.del(lockKey); }catch(e){ /* ignore */ }
   }
@@ -151,6 +152,9 @@ function attachSocketIO(io, options = {}){
   }
 
   io.on('connection', function(socket){
+    const remoteAddress = socket && socket.handshake ? socket.handshake.address : undefined;
+    logger.info('[socket] connected id=%s address=%s', socket.id, remoteAddress || '-');
+
     if(enableBackgroundSync) {
       // trigger background job: ensure stock_date has entries from 2025-01-01 to today
       runStockBackgroundFill({ io, clientSession, stock, socketId: socket.id });
@@ -160,8 +164,8 @@ function attachSocketIO(io, options = {}){
       io.to(socket.id).emit('dt', new Date().toGMTString());
     });
 
-    socket.on('disconnect', function(){
-      // console.log('user disconnected: ' + socket.id);
+    socket.on('disconnect', function(reason){
+      logger.info('[socket] disconnected id=%s reason=%s', socket.id, reason || 'unknown');
     });
 
     // ---------------- Auth (session over Socket.IO) ----------------
@@ -171,6 +175,7 @@ function attachSocketIO(io, options = {}){
       try{
         const session = getSocketSession(socket);
         if(!isLoggedInSession(session)){
+          logger.info('[socket] auth:me id=%s result=unauthorized', socket.id);
           return replyAck(ack, { ok: false, error: 'Unauthorized' });
         }
         const id = session.userInfo.id;
@@ -183,10 +188,14 @@ function attachSocketIO(io, options = {}){
           session.userInfo = Object.assign({}, latest, { result: true });
         }
         const user = sanitizeUser(latest || session.userInfo);
-        if(!user) return replyAck(ack, { ok: false, error: 'Unauthorized' });
+        if(!user){
+          logger.info('[socket] auth:me id=%s result=unauthorized', socket.id);
+          return replyAck(ack, { ok: false, error: 'Unauthorized' });
+        }
+        logger.info('[socket] auth:me id=%s result=ok user=%j', socket.id, user.id);
         return replyAck(ack, { ok: true, user });
       }catch(err){
-        console.error('WS auth:me error:', err && err.message ? err.message : err);
+        logger.error('[socket] auth:me error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         return replyAck(ack, { ok: false, error: 'Internal server error' });
       }
     });
@@ -200,6 +209,7 @@ function attachSocketIO(io, options = {}){
       try{
         const { id, password } = readLoginFields(payload);
         if(id === undefined || id === null || String(id).trim() === '' || password === undefined || password === null || String(password) === ''){
+          logger.warn('[socket] auth:login failed id=%s user=%j reason=missing-credentials', socket.id, id === undefined ? null : id);
           return replyAck(ack, { ok: false, error: 'id and password are required' });
         }
         let userInfo;
@@ -209,19 +219,24 @@ function attachSocketIO(io, options = {}){
           userInfo = { result: false };
         }
         if(!userInfo || !userInfo.result){
+          logger.warn('[socket] auth:login failed id=%s user=%j reason=invalid-credentials', socket.id, id);
           return replyAck(ack, { ok: false, error: 'Invalid credentials' });
         }
         const session = getSocketSession(socket);
         if(!session){
+          logger.error('[socket] auth:login failed id=%s user=%j reason=session-unavailable', socket.id, id);
           return replyAck(ack, { ok: false, error: 'Session unavailable' });
         }
         session.login = true;
         session.userInfo = userInfo;
-        const respond = () => replyAck(ack, { ok: true, user: sanitizeUser(userInfo) });
+        const respond = () => {
+          logger.info('[socket] auth:login success id=%s user=%j', socket.id, userInfo.id);
+          replyAck(ack, { ok: true, user: sanitizeUser(userInfo) });
+        };
         if(typeof session.save === 'function'){
           session.save(function(err){
             if(err){
-              console.error('WS session save error:', err && err.message ? err.message : err);
+              logger.error('[socket] auth:login failed id=%s user=%j reason=session-save-error: %s', socket.id, userInfo.id, err && err.message ? err.message : err);
               return replyAck(ack, { ok: false, error: 'Internal server error' });
             }
             respond();
@@ -230,7 +245,7 @@ function attachSocketIO(io, options = {}){
           respond();
         }
       }catch(err){
-        console.error('WS auth:login error:', err && err.message ? err.message : err);
+        logger.error('[socket] auth:login error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         return replyAck(ack, { ok: false, error: 'Internal server error' });
       }
     });
@@ -242,20 +257,23 @@ function attachSocketIO(io, options = {}){
       try{
         const session = getSocketSession(socket);
         if(!session){
+          logger.info('[socket] auth:logout id=%s user=%j', socket.id, null);
           return replyAck(ack, { ok: true });
         }
+        const userId = session.userInfo ? session.userInfo.id : null;
         session.login = false;
         delete session.userInfo;
+        logger.info('[socket] auth:logout id=%s user=%j', socket.id, userId);
         if(typeof session.save === 'function'){
           session.save(function(err){
-            if(err) console.error('WS session save error:', err && err.message ? err.message : err);
+            if(err) logger.error('[socket] auth:logout session save error id=%s: %s', socket.id, err && err.message ? err.message : err);
             replyAck(ack, { ok: true });
           });
         }else{
           replyAck(ack, { ok: true });
         }
       }catch(err){
-        console.error('WS auth:logout error:', err && err.message ? err.message : err);
+        logger.error('[socket] auth:logout error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         replyAck(ack, { ok: true });
       }
     });
@@ -274,7 +292,7 @@ function attachSocketIO(io, options = {}){
         const result = await stockService.queryStocks(payload, { clientSession, stock });
         io.to(socket.id).emit('res_stock_data', result);
       }catch(err){
-        console.error('WS req_stock_data error:', err && err.message);
+        logger.error('[socket] req_stock_data error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         if(err && err.status === 400){
           io.to(socket.id).emit('res_stock_data', { error: err.message });
         }else{
@@ -301,7 +319,7 @@ function attachSocketIO(io, options = {}){
         const result = await stockService.getStockHistory(code, start, end, { clientSession, stock });
         io.to(socket.id).emit('res_stock_history', result);
       }catch(err){
-        console.error('WS req_stock_history error:', err && err.message);
+        logger.error('[socket] req_stock_history error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         if(err && err.status === 400){
           io.to(socket.id).emit('res_stock_history', { error: err.message });
         }else{
@@ -321,7 +339,7 @@ function attachSocketIO(io, options = {}){
         const result = await stockService.locateStock(payload, { clientSession, stock });
         io.to(socket.id).emit('res_locate_stock', result);
       }catch(err){
-        console.error('req_locate_stock error', err && err.message);
+        logger.error('[socket] req_locate_stock error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         io.to(socket.id).emit('res_locate_stock', { error: err && err.message });
       }
     });
@@ -334,7 +352,7 @@ function attachSocketIO(io, options = {}){
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
-        console.error('req_watchlist_get error', err && err.message);
+        logger.error('[socket] req_watchlist_get error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         io.to(socket.id).emit('res_watchlist_get', {});
       }
     });
@@ -354,7 +372,7 @@ function attachSocketIO(io, options = {}){
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
-        console.error('req_watchlist_add error', err && err.message);
+        logger.error('[socket] req_watchlist_add error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         io.to(socket.id).emit('res_watchlist_get', {});
       }
     });
@@ -373,7 +391,7 @@ function attachSocketIO(io, options = {}){
           io.to(socket.id).emit('res_watchlist_get', map || {});
         }
       }catch(err){
-        console.error('req_watchlist_remove error', err && err.message);
+        logger.error('[socket] req_watchlist_remove error id=%s: %s', socket.id, err && err.stack ? err.stack : err);
         io.to(socket.id).emit('res_watchlist_get', {});
       }
     });
