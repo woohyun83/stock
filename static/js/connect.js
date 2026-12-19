@@ -1,6 +1,7 @@
 $(document).ready(function() {
 	try{
-		bedSocket = io(websocket_host,{withCredentials: true,transports:['websocket'], reconnection:false});
+		var socketTarget = (typeof socket_url !== 'undefined' && socket_url) ? socket_url : ((typeof websocket_host !== 'undefined' && websocket_host) ? websocket_host : undefined);
+		bedSocket = io(socketTarget, {withCredentials: true, transports:['websocket'], reconnection:false});
 		// Reconnects on disconnection
 		var attempts = 0;
 		var tryReconnect = function(){

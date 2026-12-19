@@ -42,9 +42,11 @@ block content
 
 block js
   script.
+    var socket_url = "#{socket_url}";
+    var api_url = "#{api_url}";
     var websocket_host = "#{websocket_host}";
     var path_given = "#{path}";
-  script(src='/socket.io/socket.io.js')
+  script(src=socket_script_url)
   script(src='/static/js/socket.io-stream.js')
   script(src='/static/js/connect.js')
   script(src='/static/js/browser_check.js')
