@@ -13,6 +13,7 @@ const { Server } = require('socket.io');
 const config = require('./include/config.js');
 const sessionLib = require('./include/session.js');
 const redisLib = require('./include/redis.js');
+const { logger, shutdownLogger } = require('./include/logger.js');
 const { createApiApp } = require('./include/api_app.js');
 const socketHandlers = require('./include/socket_handlers.js');
 const defaultDb = require('./include/db.js');
@@ -92,6 +93,8 @@ async function startApiServer(options = {}){
   const redisUrl = options.redisUrl || config.getRedisUrl();
   const injectedClient = Boolean(options.clientSession);
 
+  logger.info('[api] starting host=%s port=%s redis=%s pid=%s', host, port, redisUrl, process.pid);
+
   let clientSession = options.clientSession || global.clientSession;
   let ownsRedisClient = false;
   let redisClient = null;
@@ -131,7 +134,7 @@ async function startApiServer(options = {}){
         industry_theme_map.industry_build(clientSession);
         industry_theme_map.theme_build(clientSession);
       } catch (err) {
-        console.error('startup industry/theme build error:', err && err.message ? err.message : err);
+        logger.error('[api] startup industry/theme build error: %s', err && err.stack ? err.stack : err);
       }
     });
   }
@@ -139,6 +142,7 @@ async function startApiServer(options = {}){
   try {
     await listen(instance.server, port, host);
   } catch (err) {
+    logger.error('[api] failed to listen on %s:%s: %s', host, port, err && err.stack ? err.stack : err);
     try { if(instance.io) instance.io.close(); } catch (e) { /* ignore */ }
     try { if(redisClient && redisClient.isOpen) await redisClient.quit(); } catch (e) { /* ignore */ }
     throw err;
@@ -147,8 +151,10 @@ async function startApiServer(options = {}){
   const address = instance.server.address();
   instance.host = host;
   instance.port = address && typeof address === 'object' ? address.port : port;
+  logger.info('[api] listening on http://%s:%s', instance.host, instance.port);
 
   instance.close = async () => {
+    logger.info('[api] closing server pid=%s', process.pid);
     try { await new Promise((resolve) => instance.io.close(() => resolve())); }
     catch (e) { try { instance.server.close(); } catch (e2) { /* ignore */ } }
     try { if(instance.adapterClients) {
@@ -158,17 +164,46 @@ async function startApiServer(options = {}){
     if(ownsRedisClient && redisClient && redisClient.isOpen) {
       try { await redisClient.quit(); } catch (e) { /* ignore */ }
     }
+    logger.info('[api] server closed pid=%s', process.pid);
   };
 
   return instance;
 }
 
 if(require.main === module) {
-  startApiServer().then((instance) => {
-    console.log(`[api] API + Socket.IO server listening on http://${instance.host}:${instance.port}`);
+  let instance = null;
+  let shuttingDown = false;
+
+  const shutdown = (signal, exitCode = 0) => {
+    if(shuttingDown) return;
+    shuttingDown = true;
+    logger.info('[api] received %s, shutting down pid=%s', signal, process.pid);
+    Promise.resolve()
+      .then(() => (instance && instance.close ? instance.close() : null))
+      .catch((err) => logger.error('[api] shutdown error: %s', err && err.stack ? err.stack : err))
+      .then(() => shutdownLogger())
+      .catch((err) => console.error('[api] logger shutdown error:', err && err.message ? err.message : err))
+      .then(() => process.exit(exitCode));
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('uncaughtException', (err) => {
+    logger.error('[api] uncaughtException: %s', err && err.stack ? err.stack : err);
+    shutdown('uncaughtException', 1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    logger.error('[api] unhandledRejection: %s', reason && reason.stack ? reason.stack : reason);
+  });
+
+  startApiServer().then((started) => {
+    instance = started;
+    logger.info('[api] API + Socket.IO server listening on http://%s:%s', instance.host, instance.port);
   }).catch((err) => {
-    console.error('[api] failed to start server:', err && err.stack ? err.stack : err);
-    process.exit(1);
+    logger.error('[api] failed to start server: %s', err && err.stack ? err.stack : err);
+    shutdownLogger()
+      .catch(() => {})
+      .then(() => process.exit(1));
   });
 }
 

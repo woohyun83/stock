@@ -4,6 +4,10 @@
     "start:combined": "node app.js",
     "start:api": "node server_api.js",
     "start:web": "node server_web.js",
+    "api:start": "node scripts/server_ctl.js start",
+    "api:stop": "node scripts/server_ctl.js stop",
+    "api:status": "node scripts/server_ctl.js status",
+    "api:restart": "node scripts/server_ctl.js restart",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
@@ -20,6 +24,7 @@
     "express": "^5.1.0",
     "express-session": "^1.18.2",
     "iconv-lite": "^0.7.0",
+    "log4js": "^6.9.1",
     "luxon": "^3.7.2",
     "pug": "^3.0.3",
     "redis": "^5.8.3",
